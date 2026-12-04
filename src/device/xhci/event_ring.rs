@@ -172,6 +172,9 @@ impl EventRing {
     }
 
     /// Enqueue a new Event TRB into the Ring.
+    ///
+    /// This function might block indefinetly if system software does not clear
+    /// space on the Event Ring to make space for new ones.
     pub async fn enqueue(
         &mut self,
         trb: &EventTrb,
@@ -189,6 +192,7 @@ impl EventRing {
         // 4. Wait for system software to use a Doorbell as a signal for free space
         //    after advancing the Event Ring Dequeue Pointer (ERDP).
         while self.check_event_ring_full(base_address, segment_table_size, erdp.dequeue_pointer()) {
+            // TODO race condition for the waiting and sending after an erdp write happened starts here and goes until this task is waiting for a notification
             let event_ring_full_event =
                 EventTrb::new_host_controller_event(CompletionCode::EventRingFullError);
             let trb_bytes = event_ring_full_event.to_bytes(self.cycle_state);
@@ -201,7 +205,6 @@ impl EventRing {
 
             interrupt_line_wrapper.interrupt();
 
-            // TODO add reset backdoor (maybe using select!())
             self.wait_for_space(base_address, segment_table_size, erdp)
                 .await;
         }

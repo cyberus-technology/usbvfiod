@@ -218,6 +218,7 @@ impl EventWorker {
         loop {
             match self.next_msg().await? {
                 InterrupterMessage::SendEvent(event_trb) => {
+                    // TODO add some sort of backdoor for InterrupterMessage::Reset while waiting for free space on the Event Ring
                     self.event_ring
                         .enqueue(
                             &event_trb,
