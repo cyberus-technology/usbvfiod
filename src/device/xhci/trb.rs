@@ -823,7 +823,7 @@ pub enum TransferTrbVariant {
     SetupStage(SetupStageTrb),
     DataStage(DataStageTrb),
     StatusStage(StatusStageTrb),
-    Isoch,
+    Isoch(IsochTrb),
     EventData(EventDataTrb),
     NoOp(NoOpTrb),
     Unrecognized(RawTrbBuffer, TrbParseError),
@@ -849,7 +849,7 @@ impl TransferTrbVariant {
             trb_types::SETUP_STAGE => parse(Self::SetupStage, bytes),
             trb_types::DATA_STAGE => parse(Self::DataStage, bytes),
             trb_types::STATUS_STAGE => parse(Self::StatusStage, bytes),
-            trb_types::ISOCH => Self::Isoch,
+            trb_types::ISOCH => parse(Self::Isoch, bytes),
             trb_types::EVENT_DATA => parse(Self::EventData, bytes),
             trb_types::NO_OP => parse(Self::NoOp, bytes),
             trb_type => Self::Unrecognized(bytes, TrbParseError::UnknownTrbType(trb_type)),
@@ -936,6 +936,67 @@ impl TrbDmaInfo for NormalTrb {
     }
     fn has_interrupt_on_completion(&self) -> bool {
         self.interrupt_on_completion
+    }
+}
+
+/// Isoch TRB data structure: the first TRB of an isochronous TD.
+///
+/// The data related fields have the same layout as in the Normal TRB.
+/// See XHCI specification Section 6.4.1.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsochTrb {
+    pub data_pointer: u64,
+    /// 17 Bit
+    pub transfer_length: u32,
+    pub interrupt_on_short: bool,
+    pub chain: bool,
+    pub interrupt_on_completion: bool,
+    pub immediate_data: bool,
+    /// Frame ID (11 bit), only meaningful without SIA
+    pub frame_id: u16,
+    /// Start Isoch ASAP
+    pub start_isoch_asap: bool,
+}
+
+impl TrbData for IsochTrb {
+    /// Parse data of an Isoch TRB.
+    ///
+    /// Only `TransferTrbVariant::try_from` should call this function.
+    fn parse(trb_bytes: RawTrbBuffer) -> Result<Self, TrbParseError> {
+        let trb_type = trb_bytes[13] >> 2;
+        assert_eq!(
+            trb_types::ISOCH,
+            trb_type,
+            "IsochTrb::parse called on TRB data with incorrect TRB type ({trb_type:#x})"
+        );
+
+        // SAFETY: range matches array length
+        let dp_bytes: [u8; 8] = trb_bytes[0..8].try_into().unwrap();
+        let data_pointer = u64::from_le_bytes(dp_bytes);
+
+        let tl_bytes: [u8; 4] = [trb_bytes[8], trb_bytes[9], trb_bytes[10] & 0x01, 0];
+        let transfer_length = u32::from_le_bytes(tl_bytes);
+
+        let interrupt_on_short = trb_bytes[12] & 0x04 != 0;
+        let chain = trb_bytes[12] & 0x10 != 0;
+        let interrupt_on_completion = trb_bytes[12] & 0x20 != 0;
+        let immediate_data = trb_bytes[12] & 0x40 != 0;
+        // Frame ID: bits 30:20 of the control dword
+        let control =
+            u32::from_le_bytes([trb_bytes[12], trb_bytes[13], trb_bytes[14], trb_bytes[15]]);
+        let frame_id = ((control >> 20) & 0x7ff) as u16;
+        let start_isoch_asap = control & (1 << 31) != 0;
+
+        Ok(Self {
+            data_pointer,
+            transfer_length,
+            interrupt_on_short,
+            chain,
+            interrupt_on_completion,
+            immediate_data,
+            frame_id,
+            start_isoch_asap,
+        })
     }
 }
 
@@ -1579,6 +1640,26 @@ mod tests {
             interrupt_on_completion: true,
             interrupt_on_short: true,
             immediate_data: false,
+        });
+        assert_eq!(TransferTrbVariant::parse(trb_bytes), expected);
+    }
+
+    #[test]
+    fn test_parse_isoch_trb() {
+        // control dword: SIA, Frame ID 0x123, type Isoch, IOC, ISP, cycle bit
+        let trb_bytes = [
+            0x11, 0x22, 0x44, 0x33, 0x66, 0x55, 0x88, 0x77, 0x00, 0x04, 0x01, 0x00, 0x25, 0x14,
+            0x30, 0x92,
+        ];
+        let expected = TransferTrbVariant::Isoch(IsochTrb {
+            data_pointer: 0x7788556633442211,
+            transfer_length: 0x10400,
+            interrupt_on_short: true,
+            chain: false,
+            interrupt_on_completion: true,
+            immediate_data: false,
+            frame_id: 0x123,
+            start_isoch_asap: true,
         });
         assert_eq!(TransferTrbVariant::parse(trb_bytes), expected);
     }
