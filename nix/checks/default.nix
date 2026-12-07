@@ -35,6 +35,9 @@ in
 // import ./interrupt.nix {
   inherit testutils;
 }
+// import ./config-switch.nix {
+  inherit testutils;
+}
 // import ./usb-net.nix {
   inherit testutils;
 }
