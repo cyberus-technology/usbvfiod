@@ -31,8 +31,8 @@ project in the following order:
      devices through the controller.
 1. **Everything Beyond**
    - Many topics remain open. We stay flexible regarding upcoming features.
-   - Missing features include isochronous endpoint support, non-Linux Host
-     support, and support for other VMMs than Cloud Hypervisor.
+   - Missing features include non-Linux Host support and support for other
+     VMMs than Cloud Hypervisor.
 
 If you want to use this code in production and need professional support,
 please [get in touch](https://cyberus-technology.de/en/contact).
