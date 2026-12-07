@@ -2,7 +2,10 @@
 //!
 //! See XHCI specification Section 3 for an overview about the scope of the xHC.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use tokio::runtime;
 
@@ -39,6 +42,8 @@ pub struct XhciController<CRD: CompleteRealDevice> {
     slot_manager: SlotManager,
     usbcmd: UsbcmdRegister,
     usbsts: UsbstsRegister,
+    /// Reference point for the Microframe Index register.
+    creation_time: Instant,
 }
 
 impl<CRD: CompleteRealDevice> XhciController<CRD> {
@@ -79,6 +84,7 @@ impl<CRD: CompleteRealDevice> XhciController<CRD> {
             slot_manager,
             usbcmd,
             usbsts,
+            creation_time: Instant::now(),
         }
     }
 
@@ -238,7 +244,9 @@ impl<CRD: CompleteRealDevice> PciDevice for XhciController<CRD> {
             offset::DOORBELL_CONTROLLER => 0, // kernel reads the doorbell after write
             // Device Doorbell Registers (DOORBELL_DEVICE)
             offset::DOORBELL_DEVICE..offset::DOORBELL_DEVICE_END => 0,
-            offset::MFINDEX => 0x0,
+            // A free-running counter of 125 µs microframes (14 bit). Drivers
+            // use it to schedule isochronous transfers.
+            offset::MFINDEX => (self.creation_time.elapsed().as_micros() / 125) as u64 & 0x3fff,
 
             // Port Status and Control Register (PORTSC)
             addr if get_portsc_id(addr).is_some() => {
