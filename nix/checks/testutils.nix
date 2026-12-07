@@ -62,6 +62,7 @@ let
               e2fsprogs
               lsof
               socat
+              alsa-utils
             ];
 
             # Give the passed-through usb-net device a stable name. IP-address configuration
@@ -380,6 +381,16 @@ let
     in
     "-netdev user,id=net${deviceId},net=${usbNetSubnet},restrict=on,hostfwd=tcp:127.0.0.1:${port}-${usbNetGuestIp}:${port} -device usb-net,netdev=net${deviceId},mac=${usbNetMac},bus=${deviceBus}.0,port=${devicePort}";
 
+  # Where QEMU records the output of an audio device.
+  mkAudioWavPath = testname: device: "/tmp/${testname}-${device.udevRule.symlink}.wav";
+
+  # Add a usb audio device, which plays through an isochronous OUT endpoint.
+  # QEMU records everything the guest plays into a wav file (see
+  # mkAudioWavPath) that the test driver can read.
+  mkQemuAudio =
+    deviceId: wavFile: deviceBus: devicePort:
+    "-audiodev wav,id=snd${deviceId},path=${wavFile},out.frequency=48000,out.channels=2,out.format=s16 -device usb-audio,audiodev=snd${deviceId},bus=${deviceBus}.0,port=${devicePort}";
+
   # Create a usb device on our QEMU bus-id corresponding with the declared usb version.
   mkUsbDeviceType =
     testname: device:
@@ -401,8 +412,12 @@ let
       }" "${builtins.toString device.usbPort}"
     else if (device.type == "net") then
       mkQemuNetAdapter "${device.udevRule.symlink}" "${deviceBus}" "${builtins.toString device.usbPort}"
+    else if (device.type == "audio") then
+      mkQemuAudio "${device.udevRule.symlink}" (mkAudioWavPath testname device) "${
+        deviceBus
+      }" "${builtins.toString device.usbPort}"
     else
-      builtins.abort ''wrong device type; types supported are "block", "hid", "serial" and "net"'';
+      builtins.abort ''wrong device type; types supported are "block", "hid", "serial", "net" and "audio"'';
 
   # Respect if attached at host on boot option is true to create the QEMU device option.
   mkUsbDevice =
@@ -462,11 +477,16 @@ let
   sanityCheckDevice =
     device:
     assert (
-      device.type == "block" || device.type == "hid" || device.type == "serial" || device.type == "net"
+      device.type == "block"
+      || device.type == "hid"
+      || device.type == "serial"
+      || device.type == "net"
+      || device.type == "audio"
     );
     assert (device.usbVersion == "1.1" || device.usbVersion == "2" || device.usbVersion == "3");
-    # QEMU's usb-net is full-speed only and cannot attach to the EHCI controller.
+    # QEMU's usb-net and usb-audio are full-speed only and cannot attach to the EHCI controller.
     assert (device.type != "net" || device.usbVersion != "2");
+    assert (device.type != "audio" || device.usbVersion != "2");
     assert (builtins.typeOf device.usbPort == "int" || builtins.typeOf device.usbPort == "string");
     assert (builtins.typeOf device.udevRule.enable == "bool");
     assert (builtins.typeOf device.udevRule.symlink == "string");
@@ -654,7 +674,7 @@ in
   inherit usbVersions;
 
   # helper functions
-  inherit mkNetboot mkDeviceFlag;
+  inherit mkNetboot mkDeviceFlag mkAudioWavPath;
 
   # other exports for building tests
   inherit basicMachineConfig passthru;
@@ -683,6 +703,10 @@ in
     names the interface `usbNetInterface`; the test has to configure it.
     Note: Only one net device per test is supported, and it cannot use usbVersion "2".
 
+    For an audio device, QEMU's usb-audio records what the nested guest plays
+    (48 kHz, stereo, S16_LE) into the wav file at `mkAudioWavPath name device`,
+    which the test driver can read. It cannot use usbVersion "2" either.
+
     Provides QoL variables ONE_MINUTE and TWO_MINUTES to use as timeout argument and call `.succeed(commands, timeout=ONE_MINUTE)` instead of writing `.succeed(command, timeout=datetime.timedelta(minutes=1))` or declaring variables on each test.
 
     # Inputs
@@ -700,7 +724,7 @@ in
       useFileDescriptor :: Bool
       virtualDevices :: [
         {
-        type :: "block" || "hid" || "serial" || "net"
+        type :: "block" || "hid" || "serial" || "net" || "audio"
         usbVersion :: "1.1" || "2" || "3"
         usbPort :: Integer || String
         udevRule.enable :: Bool

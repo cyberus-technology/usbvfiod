@@ -35,6 +35,9 @@ in
 // import ./interrupt.nix {
   inherit testutils;
 }
+// import ./isochronous.nix {
+  inherit testutils;
+}
 // import ./config-switch.nix {
   inherit testutils;
 }
