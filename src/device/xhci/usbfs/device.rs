@@ -28,7 +28,7 @@ use crate::device::xhci::real_device::Speed;
 
 use super::{
     descriptors::{DeviceDescriptors, EndpointDescriptor},
-    sys::{self, Urb},
+    sys::{self, IsoPacketDesc, Urb},
 };
 
 /// The kind of transfer an URB performs.
@@ -37,6 +37,7 @@ pub enum UrbKind {
     Control,
     Bulk,
     Interrupt,
+    Isochronous,
 }
 
 impl UrbKind {
@@ -45,11 +46,12 @@ impl UrbKind {
             Self::Control => sys::URB_TYPE_CONTROL,
             Self::Bulk => sys::URB_TYPE_BULK,
             Self::Interrupt => sys::URB_TYPE_INTERRUPT,
+            Self::Isochronous => sys::URB_TYPE_ISO,
         }
     }
 }
 
-/// Outcome of an URB.
+/// Outcome of an URB (or of a single packet of an isochronous URB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UrbStatus {
     Completed,
@@ -73,12 +75,19 @@ impl UrbStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsoPacketResult {
+    pub status: UrbStatus,
+    pub actual_length: usize,
+}
+
 #[derive(Debug)]
 pub struct UrbCompletion {
     pub status: UrbStatus,
     pub actual_length: usize,
     /// The buffer that was submitted. For IN transfers it contains the received data.
     pub buffer: Vec<u8>,
+    pub iso_packets: Vec<IsoPacketResult>,
 }
 
 impl UrbCompletion {
@@ -87,6 +96,7 @@ impl UrbCompletion {
             status,
             actual_length: 0,
             buffer: vec![],
+            iso_packets: vec![],
         }
     }
 }
@@ -96,6 +106,8 @@ pub struct UrbRequest {
     pub kind: UrbKind,
     pub endpoint: u8,
     pub buffer: Vec<u8>,
+    /// Requested length of each packet; only for isochronous URBs.
+    pub iso_packet_lengths: Vec<u32>,
 }
 
 /// Identifies a submitted URB (the address of its kernel-visible structure).
@@ -110,20 +122,25 @@ pub struct SubmittedUrb {
     pub completion: oneshot::Receiver<UrbCompletion>,
 }
 
-/// Memory for a `struct usbdevfs_urb`.
+/// Memory for a `struct usbdevfs_urb` followed by its iso packet descriptors.
 #[derive(Debug)]
 struct UrbStorage(Box<[u64]>);
 
 impl UrbStorage {
-    fn new() -> Self {
-        let bytes = size_of::<Urb>();
+    fn new(iso_packets: usize) -> Self {
+        let bytes = size_of::<Urb>() + iso_packets * size_of::<IsoPacketDesc>();
         // u64 elements give us the 8-byte alignment that Urb needs. All-zero
-        // is a valid bit pattern for Urb.
+        // is a valid bit pattern for both Urb and IsoPacketDesc.
         Self(vec![0u64; bytes.div_ceil(size_of::<u64>())].into_boxed_slice())
     }
 
     fn urb(&mut self) -> *mut Urb {
         self.0.as_mut_ptr().cast()
+    }
+
+    fn iso_descriptors(&mut self) -> *mut IsoPacketDesc {
+        // The descriptors directly follow the Urb struct (flexible array member).
+        self.urb().wrapping_add(1).cast()
     }
 }
 
@@ -363,19 +380,31 @@ impl UsbfsDevice {
             kind,
             endpoint,
             mut buffer,
+            iso_packet_lengths,
         } = request;
-        let buffer_length =
-            i32::try_from(buffer.len()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let invalid = |_| io::Error::from_raw_os_error(libc::EINVAL);
+        let buffer_length = i32::try_from(buffer.len()).map_err(invalid)?;
+        let number_of_packets = i32::try_from(iso_packet_lengths.len()).map_err(invalid)?;
 
-        let mut storage = UrbStorage::new();
+        let mut storage = UrbStorage::new(iso_packet_lengths.len());
         let urb = storage.urb();
+        let iso_descriptors = storage.iso_descriptors();
         // SAFETY: The storage is zero-initialized, suitably aligned and large
-        // enough for the Urb.
+        // enough for the Urb followed by `iso_packet_lengths.len()` descriptors.
         unsafe {
             (*urb).urb_type = kind.raw();
             (*urb).endpoint = endpoint;
+            (*urb).flags = if kind == UrbKind::Isochronous {
+                sys::URB_ISO_ASAP
+            } else {
+                0
+            };
             (*urb).buffer = buffer.as_mut_ptr().cast();
             (*urb).buffer_length = buffer_length;
+            (*urb).number_of_packets = number_of_packets;
+            for (i, &length) in iso_packet_lengths.iter().enumerate() {
+                (*iso_descriptors.add(i)).length = length;
+            }
         }
 
         // SAFETY: The URB and the buffer are valid as set up above. Both are
@@ -447,14 +476,31 @@ impl UsbfsDevice {
         drop(pending);
 
         let urb = entry.storage.urb();
+        let iso_descriptors = entry.storage.iso_descriptors();
         // SAFETY: The URB was reaped, so the kernel is done with it. The
-        // storage holds a valid Urb.
-        let (status, actual_length) = unsafe { ((*urb).status, (*urb).actual_length) };
+        // storage holds a valid Urb followed by `number_of_packets` descriptors.
+        let (status, actual_length, iso) = unsafe {
+            let packets = usize::try_from((*urb).number_of_packets).unwrap_or(0);
+            let iso: Vec<IsoPacketDesc> = if (*urb).urb_type == sys::URB_TYPE_ISO {
+                (0..packets).map(|i| *iso_descriptors.add(i)).collect()
+            } else {
+                vec![]
+            };
+            ((*urb).status, (*urb).actual_length, iso)
+        };
 
         let completion = UrbCompletion {
             status: self.map_status(status),
             actual_length: usize::try_from(actual_length).unwrap_or(0),
             buffer: std::mem::take(&mut entry.buffer),
+            iso_packets: iso
+                .iter()
+                .map(|desc| IsoPacketResult {
+                    // The kernel stores a negative errno in an unsigned field.
+                    status: self.map_status(desc.status as i32),
+                    actual_length: desc.actual_length as usize,
+                })
+                .collect(),
         };
 
         if let Some(responder) = entry.responder.take() {

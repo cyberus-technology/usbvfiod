@@ -563,18 +563,10 @@ impl Slot {
     ///
     /// # Limitations
     ///
-    /// This currently only checks the EP Type field. It will return false on not
-    /// valid or not yet implemented endpoint types that are, according to spec,
-    /// valid values.
+    /// This currently only checks the EP Type field. It will return false on
+    /// invalid endpoint types.
     fn check_endpoint_context(&self, context: &EndpointContext) -> bool {
-        match context.get_endpoint_type() {
-            EndpointType::NotValid => return false,
-            EndpointType::IsochOut => return false,
-            EndpointType::IsochIn => return false,
-            _ => {}
-        }
-
-        true
+        context.get_endpoint_type() != EndpointType::NotValid
     }
 
     fn dma_copy_slot_context(&self, input_context_pointer: u64, base_address: u64) {

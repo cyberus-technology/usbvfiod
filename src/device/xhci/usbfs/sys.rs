@@ -9,9 +9,12 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd},
 };
 
+pub const URB_TYPE_ISO: c_uchar = 0;
 pub const URB_TYPE_INTERRUPT: c_uchar = 1;
 pub const URB_TYPE_CONTROL: c_uchar = 2;
 pub const URB_TYPE_BULK: c_uchar = 3;
+
+pub const URB_ISO_ASAP: c_uint = 0x02;
 
 /// Values returned by `USBDEVFS_GET_SPEED` (`enum usb_device_speed`).
 pub mod speed {
@@ -21,6 +24,15 @@ pub mod speed {
     pub const WIRELESS: i32 = 4;
     pub const SUPER: i32 = 5;
     pub const SUPER_PLUS: i32 = 6;
+}
+
+/// `struct usbdevfs_iso_packet_desc`
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IsoPacketDesc {
+    pub length: c_uint,
+    pub actual_length: c_uint,
+    pub status: c_uint,
 }
 
 /// `struct usbdevfs_urb` without the trailing flexible `iso_frame_desc` array.
@@ -239,6 +251,7 @@ mod tests {
     #[test]
     fn struct_layout() {
         assert_eq!(size_of::<Urb>(), 56);
+        assert_eq!(size_of::<IsoPacketDesc>(), 12);
         assert_eq!(size_of::<CtrlTransfer>(), 24);
     }
 }

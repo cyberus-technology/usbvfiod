@@ -1,7 +1,7 @@
 use tokio_util::sync::CancellationToken;
 
 use crate::device::xhci::real_endpoint_handle::{
-    RealControlEndpointHandle, RealInEndpointHandle, RealOutEndpointHandle,
+    RealControlEndpointHandle, RealInEndpointHandle, RealIsochEndpointHandle, RealOutEndpointHandle,
 };
 
 use std::fmt::{self, Debug};
@@ -41,6 +41,7 @@ pub trait RealDevice: Debug + Send + Sync + 'static {
     type RBOEH: RealOutEndpointHandle;
     type RIIEH: RealInEndpointHandle;
     type RIOEH: RealOutEndpointHandle;
+    type RISOEH: RealIsochEndpointHandle;
 
     fn speed(&self) -> Option<Speed>;
     fn control_endpoint_handle(&self) -> Self::RCEH;
@@ -48,6 +49,7 @@ pub trait RealDevice: Debug + Send + Sync + 'static {
     fn bulk_out_endpoint_handle(&self, endpoint_id: u8) -> Self::RBOEH;
     fn interrupt_in_endpoint_handle(&self, endpoint_id: u8) -> Self::RIIEH;
     fn interrupt_out_endpoint_handle(&self, endpoint_id: u8) -> Self::RIOEH;
+    fn isoch_endpoint_handle(&self, endpoint_id: u8) -> Self::RISOEH;
 }
 
 pub trait Identifier: Debug + Copy + Eq + Send + Sync + 'static {}
@@ -123,6 +125,7 @@ pub mod tests {
             endpoint_handle::tests::testutils::{
                 MockRealControlEndpointReadStatic, MockRealInEndpoint, MockRealOutEndpoint,
             },
+            isoch_endpoint::tests::testutils::MockRealIsochEndpoint,
             real_device,
         };
 
@@ -135,6 +138,7 @@ pub mod tests {
             type RBOEH = MockRealOutEndpoint;
             type RIIEH = MockRealInEndpoint;
             type RIOEH = MockRealOutEndpoint;
+            type RISOEH = MockRealIsochEndpoint;
 
             fn speed(&self) -> Option<real_device::Speed> {
                 Some(Speed::Super)
@@ -158,6 +162,10 @@ pub mod tests {
 
             fn interrupt_out_endpoint_handle(&self, _endpoint_id: u8) -> Self::RIOEH {
                 MockRealOutEndpoint::new()
+            }
+
+            fn isoch_endpoint_handle(&self, _endpoint_id: u8) -> Self::RISOEH {
+                MockRealIsochEndpoint::default()
             }
         }
     }

@@ -63,3 +63,48 @@ pub struct InTrbProcessingResult {
     pub status: InTrbProcessingStatus,
     pub data: Vec<u8>,
 }
+
+/// One packet (one isochronous TD of the guest) of an isochronous transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsochPacketRequest {
+    /// Number of bytes to transfer. For OUT endpoints, equal to `data.len()`.
+    pub length: usize,
+    /// The data to send; empty for IN endpoints.
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsochPacketStatus {
+    Success,
+    /// The transfer was cancelled before the packet was transferred.
+    Cancelled,
+    Disconnect,
+    TransactionError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsochPacketResult {
+    pub status: IsochPacketStatus,
+    /// Number of bytes transferred.
+    pub actual_length: usize,
+    /// The received data (`actual_length` bytes); empty for OUT endpoints.
+    pub data: Vec<u8>,
+}
+
+/// An isochronous endpoint of a real device.
+///
+/// Unlike the other endpoint handles, multiple transfers can be in flight.
+/// Each transfer bundles several packets. Completions are delivered in
+/// submission order, with one result per submitted packet.
+pub trait RealIsochEndpointHandle: Debug + Send + 'static {
+    type CompletionFuture<'a>: Future<Output = anyhow::Result<Vec<IsochPacketResult>>> + Send + 'a;
+
+    fn submit(&mut self, packets: Vec<IsochPacketRequest>);
+    /// Wait for the oldest submitted transfer. Must be cancel-safe.
+    fn next_completion(&mut self) -> Self::CompletionFuture<'_>;
+    /// Number of submitted transfers that were not returned by `next_completion` yet.
+    fn in_flight(&self) -> usize;
+    /// Request cancellation of all submitted transfers. Their completions are
+    /// still delivered by `next_completion`.
+    fn cancel_all(&mut self);
+}

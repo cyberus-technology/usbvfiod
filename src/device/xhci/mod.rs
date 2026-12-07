@@ -6,6 +6,7 @@ pub mod endpoint_launcher;
 pub mod event_ring;
 pub mod hotplug_endpoint_handle;
 pub mod interrupter;
+pub mod isoch_endpoint;
 pub mod linked_ring;
 pub mod port;
 pub mod real_device;

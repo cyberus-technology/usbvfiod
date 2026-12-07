@@ -22,8 +22,9 @@ use crate::device::xhci::{
     real_device::{RealDevice, Speed},
     real_endpoint_handle::{
         ControlRequestProcessingResult, InTrbProcessingResult, InTrbProcessingStatus,
-        OutTrbProcessingResult, OutTrbProcessingStatus, RealControlEndpointHandle,
-        RealInEndpointHandle, RealOutEndpointHandle,
+        IsochPacketRequest, IsochPacketResult, IsochPacketStatus, OutTrbProcessingResult,
+        OutTrbProcessingStatus, RealControlEndpointHandle, RealInEndpointHandle,
+        RealIsochEndpointHandle, RealOutEndpointHandle,
     },
     usbrequest::UsbRequest,
 };
@@ -76,6 +77,7 @@ impl RealDevice for UsbfsRealDevice {
     type RBOEH = UsbfsOutEndpointHandle;
     type RIIEH = UsbfsInEndpointHandle;
     type RIOEH = UsbfsOutEndpointHandle;
+    type RISOEH = UsbfsIsochEndpointHandle;
 
     fn speed(&self) -> Option<Speed> {
         self.device.speed()
@@ -110,6 +112,14 @@ impl RealDevice for UsbfsRealDevice {
     fn interrupt_out_endpoint_handle(&self, endpoint_id: u8) -> Self::RIOEH {
         UsbfsOutEndpointHandle {
             queue: UrbQueue::new(self.device.clone(), endpoint_id, UrbKind::Interrupt),
+        }
+    }
+
+    fn isoch_endpoint_handle(&self, endpoint_id: u8) -> Self::RISOEH {
+        UsbfsIsochEndpointHandle {
+            queue: UrbQueue::new(self.device.clone(), endpoint_id, UrbKind::Isochronous),
+            direction_in: endpoint_id % 2 == 1,
+            requested_lengths: VecDeque::new(),
         }
     }
 }
@@ -251,6 +261,7 @@ impl UsbfsControlEndpointHandle {
             kind: UrbKind::Control,
             endpoint: 0,
             buffer,
+            iso_packet_lengths: vec![],
         };
         match self.device.submit(urb_request) {
             Ok(urb) => PendingControl::Urb { urb, direction_in },
@@ -373,11 +384,12 @@ impl UrbQueue {
         }
     }
 
-    fn submit(&mut self, buffer: Vec<u8>) {
+    fn submit(&mut self, buffer: Vec<u8>, iso_packet_lengths: Vec<u32>) {
         let request = UrbRequest {
             kind: self.kind,
             endpoint: self.endpoint_address,
             buffer,
+            iso_packet_lengths,
         };
         let entry = match self.device.submit(request) {
             Ok(urb) => InFlight::Submitted(urb),
@@ -458,7 +470,7 @@ impl RealInEndpointHandle for UsbfsInEndpointHandle {
             .endpoint_descriptor(self.queue.endpoint_address)
             .map_or(0, |endpoint| endpoint.packet_size());
         let size = determine_buffer_size(length, max_packet_size);
-        self.queue.submit(vec![0; size]);
+        self.queue.submit(vec![0; size], vec![]);
 
         Ok(())
     }
@@ -508,7 +520,7 @@ impl RealOutEndpointHandle for UsbfsOutEndpointHandle {
         Pin<Box<dyn Future<Output = anyhow::Result<OutTrbProcessingResult>> + Send + 'a>>;
 
     fn submit(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
-        self.queue.submit(data);
+        self.queue.submit(data, vec![]);
 
         Ok(())
     }
@@ -530,6 +542,114 @@ impl BaseEndpointHandle for UsbfsOutEndpointHandle {
 
     fn cancel(&mut self) -> Self::CompletionFuture<'_> {
         Box::pin(self.queue.cancel_all())
+    }
+}
+
+// =====================================================================
+// Isochronous endpoints
+// =====================================================================
+
+#[derive(Debug)]
+pub struct UsbfsIsochEndpointHandle {
+    queue: UrbQueue,
+    direction_in: bool,
+    /// Requested packet lengths of each URB in the queue; the kernel places
+    /// the data of each packet at the offset given by the preceding lengths.
+    requested_lengths: VecDeque<Vec<usize>>,
+}
+
+/// Map the status of one packet of an iso URB, given the URB's overall status.
+const fn isoch_packet_status(urb: UrbStatus, packet: UrbStatus) -> IsochPacketStatus {
+    match (urb, packet) {
+        (UrbStatus::Disconnected, _) | (_, UrbStatus::Disconnected) => {
+            IsochPacketStatus::Disconnect
+        }
+        (UrbStatus::Completed | UrbStatus::Cancelled, UrbStatus::Completed) => {
+            IsochPacketStatus::Success
+        }
+        // Packets of a discarded URB that were not transferred anymore.
+        (UrbStatus::Cancelled, _) => IsochPacketStatus::Cancelled,
+        _ => IsochPacketStatus::TransactionError,
+    }
+}
+
+impl RealIsochEndpointHandle for UsbfsIsochEndpointHandle {
+    type CompletionFuture<'a> =
+        Pin<Box<dyn Future<Output = anyhow::Result<Vec<IsochPacketResult>>> + Send + 'a>>;
+
+    fn submit(&mut self, packets: Vec<IsochPacketRequest>) {
+        let lengths: Vec<usize> = packets.iter().map(|packet| packet.length).collect();
+        let total_length = lengths.iter().sum();
+        let buffer = if self.direction_in {
+            vec![0; total_length]
+        } else {
+            let mut buffer = Vec::with_capacity(total_length);
+            for packet in packets {
+                buffer.extend_from_slice(&packet.data);
+            }
+            buffer
+        };
+        let iso_packet_lengths = lengths
+            .iter()
+            .map(|&length| u32::try_from(length).unwrap_or(u32::MAX))
+            .collect();
+
+        self.queue.submit(buffer, iso_packet_lengths);
+        self.requested_lengths.push_back(lengths);
+    }
+
+    fn next_completion(&mut self) -> Self::CompletionFuture<'_> {
+        Box::pin(async {
+            let completion = self.queue.next().await?;
+            let lengths = self.requested_lengths.pop_front().unwrap_or_default();
+
+            let mut offset = 0;
+            let results = lengths
+                .iter()
+                .enumerate()
+                .map(|(i, &length)| {
+                    let packet = completion.iso_packets.get(i);
+                    let packet_status = packet.map_or(completion.status, |p| p.status);
+                    let status = isoch_packet_status(completion.status, packet_status);
+                    let actual_length = match status {
+                        IsochPacketStatus::Success => {
+                            packet.map_or(0, |p| p.actual_length.min(length))
+                        }
+                        _ => 0,
+                    };
+                    let data = if self.direction_in {
+                        completion
+                            .buffer
+                            .get(offset..offset + actual_length)
+                            .unwrap_or_default()
+                            .to_vec()
+                    } else {
+                        vec![]
+                    };
+                    offset += length;
+
+                    IsochPacketResult {
+                        status,
+                        actual_length,
+                        data,
+                    }
+                })
+                .collect();
+
+            Ok(results)
+        })
+    }
+
+    fn in_flight(&self) -> usize {
+        self.queue.in_flight.len()
+    }
+
+    fn cancel_all(&mut self) {
+        for entry in &self.queue.in_flight {
+            if let InFlight::Submitted(urb) = entry {
+                self.queue.device.discard(urb.id);
+            }
+        }
     }
 }
 

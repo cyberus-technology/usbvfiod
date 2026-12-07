@@ -274,6 +274,10 @@ pub struct EndpointSender {
 }
 
 impl EndpointSender {
+    pub const fn new(msg_sender: mpsc::UnboundedSender<EndpointMessage>) -> Self {
+        Self { msg_sender }
+    }
+
     pub fn doorbell(&self) -> anyhow::Result<()> {
         self.msg_sender.send(EndpointMessage::Doorbell)?;
 

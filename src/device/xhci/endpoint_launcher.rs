@@ -18,6 +18,7 @@ use crate::{
             },
             hotplug_endpoint_handle::HotplugEndpointHandleImpl,
             interrupter::EventSender,
+            isoch_endpoint::IsochEndpointWorker,
             port::DeviceRetriever,
             real_device::{CompleteRealDevice, RealDevice},
             slot_manager::{EndpointContext, EndpointType},
@@ -218,7 +219,22 @@ impl<CRD: CompleteRealDevice> EndpointLauncher<CRD> {
                             real_endpoint,
                         )
                     }
-                    _ => panic!(
+                    EndpointType::IsochIn | EndpointType::IsochOut => {
+                        let real_endpoint = device
+                            .realdevice_ref()
+                            .isoch_endpoint_handle(request.endpoint_id);
+                        IsochEndpointWorker::launch(
+                            &self.async_runtime,
+                            self.dma_bus.clone(),
+                            self.event_sender.clone(),
+                            launch_args.slot_id,
+                            launch_args.endpoint_id,
+                            launch_args.endpoint_context,
+                            Some(real_endpoint),
+                            launch_args.detach_token,
+                        )
+                    }
+                    EndpointType::NotValid => panic!(
                         "the slot should early-reject configure endpoint commands with unsupported endpoint types; this path is hit if system software modifies the field after we check and before we use it here"
                     ),
                     }
