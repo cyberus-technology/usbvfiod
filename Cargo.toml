@@ -25,6 +25,7 @@ clap = { version = "4.5.35", features = [
   "usage",
 ], default-features = false }
 futures = "0.3.34"
+libc = "0.2.172"
 memmap2 = "0.9.5"
 nusb = { version = "0.2.0", default-features = false, features = ["tokio"] }
 replace_with = "0.1.8"
@@ -56,7 +57,6 @@ vmm-sys-util = { version = "0.15.0" }
 
 [dev-dependencies]
 proptest = "1.6.0"
-libc = "0.2.172"
 
 [lints.rust]
 missing_debug_implementations = "deny"

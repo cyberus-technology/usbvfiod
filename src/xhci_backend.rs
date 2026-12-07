@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use nusb::MaybeFuture;
 use tokio::runtime;
 use tracing::{debug, info, trace};
 
@@ -25,9 +24,9 @@ use crate::device::{
     interrupt_line::{DummyInterruptLine, InterruptLine},
     pci::{traits::PciDevice, xhci::XhciController},
     xhci::{
-        nusb::NusbRealDevice,
         port::HotplugControl,
         real_device::{CompleteRealDevice, CompleteRealDeviceImpl},
+        usbfs::{self, UsbfsRealDevice},
     },
 };
 
@@ -84,7 +83,7 @@ impl<CRD: CompleteRealDevice> XhciBackend<CRD> {
     }
 }
 
-impl XhciBackend<CompleteRealDeviceImpl<NusbRealDevice, (u8, u8)>> {
+impl XhciBackend<CompleteRealDeviceImpl<UsbfsRealDevice, (u8, u8)>> {
     pub async fn add_device_from_path(
         &self,
         path: impl AsRef<Path>,
@@ -100,14 +99,13 @@ impl XhciBackend<CompleteRealDeviceImpl<NusbRealDevice, (u8, u8)>> {
         };
 
         let file = open_file("Failed to open USB device file")?;
-        let device = nusb::Device::from_fd(file.into()).wait()?;
-        device.reset().wait()?;
+        usbfs::reset(&file).context("Failed to reset USB device")?;
+        drop(file);
 
-        // After the reset, the device instance is no longer usable and we need
-        // to reopen.
+        // A reset may make the device re-enumerate, which invalidates the
+        // open file. Reopen to be safe.
         let file = open_file("Failed to open USB device file after device reset")?;
-        let device = nusb::Device::from_fd(file.into()).wait()?;
-        let real_device = NusbRealDevice::try_new(device, async_runtime.clone())?;
+        let real_device = UsbfsRealDevice::new(file, async_runtime.clone())?;
         let complete_device = CompleteRealDeviceImpl::new((bus, dev), real_device);
         let response = self.hotplug_control().attach(complete_device).await;
         if response != Response::SuccessfulOperation {

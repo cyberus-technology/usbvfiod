@@ -7,7 +7,7 @@ The **USB Policy Daemon** (`policy_daemon`) acts as a mediation layer between th
 ### Key Components
 
 * **`nusb`**: The abstraction library used to enumerate, watch, open, and reset USB devices.
-* **`usbvfiod`**: The virtual controller daemon. It listens for commands via UNIX sockets and uses `SCM_RIGHTS` to receive open file descriptors for USB devices, which it then wraps into `nusb` handles.
+* **`usbvfiod`**: The virtual controller daemon. It listens for commands via UNIX sockets and uses `SCM_RIGHTS` to receive open file descriptors for USB devices, which it then drives through the Linux usbfs interface.
 * **Systemd**: Manages the daemon lifecycle and triggers configuration reloads.
 * **Rules**: The rule set is a plain JSON configuration file in the filesystem.
 
