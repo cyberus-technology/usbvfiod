@@ -127,8 +127,13 @@ impl Request {
     }
 
     /// Split a request into individual byte requests.
+    ///
+    /// Stops at `u64::MAX` rather than overflowing if the request wraps around the address space.
+    #[allow(unused)]
     pub fn iter_bytes(&self) -> impl Iterator<Item = Self> {
-        (self.addr..self.addr + u64::from(self.size))
+        let base = self.addr;
+        (0..u64::from(self.size))
+            .map_while(move |offset| base.checked_add(offset))
             .map(|addr| Self::new(addr, RequestSize::Size1))
     }
 }
@@ -839,6 +844,14 @@ mod tests {
 
         assert_eq!(addresses, vec![0x100, 0x101]);
         assert!(sizes.iter().all(|&s| s == RequestSize::Size1));
+    }
+
+    #[test]
+    fn request_byte_iterator_does_not_overflow_at_u64_max() {
+        let request = Request::new(u64::MAX, RequestSize::Size2);
+        let addresses = request.iter_bytes().map(|r| r.addr).collect::<Vec<_>>();
+
+        assert_eq!(addresses, vec![u64::MAX]);
     }
 
     #[test]
