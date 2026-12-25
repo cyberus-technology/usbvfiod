@@ -802,4 +802,22 @@ mod tests {
         );
         assert_eq!(cfg_space.bar(1), None);
     }
+
+    #[test]
+    fn out_of_bounds_config_space_accesses_do_not_panic() {
+        let mut cfg_space = ConfigSpaceBuilder::new(0xDEAD, 0xBEEF).config_space();
+        let size = cfg_space.size();
+
+        assert_eq!(
+            cfg_space.read(Request::new(size, RequestSize::Size4)),
+            0xFFFF_FFFF
+        );
+        assert_eq!(
+            cfg_space.read(Request::new(size - 2, RequestSize::Size4)),
+            0xFFFF_FFFF
+        );
+
+        cfg_space.write(Request::new(size - 2, RequestSize::Size4), 0);
+        cfg_space.write(Request::new(size, RequestSize::Size4), 0);
+    }
 }

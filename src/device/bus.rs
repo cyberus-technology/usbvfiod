@@ -125,12 +125,6 @@ impl Request {
     pub const fn new(addr: u64, size: RequestSize) -> Self {
         Self { addr, size }
     }
-
-    /// Split a request into individual byte requests.
-    pub fn iter_bytes(&self) -> impl Iterator<Item = Self> {
-        (self.addr..self.addr + u64::from(self.size))
-            .map(|addr| Self::new(addr, RequestSize::Size1))
-    }
 }
 
 /// A request wrapped around the address space boundary.
@@ -824,21 +818,6 @@ mod tests {
         let err_range: Result<Range<u64>, _> = request.try_into();
 
         assert_eq!(err_range, Err(WrappingRequestError {}));
-    }
-
-    #[test]
-    fn request_byte_iterator_works() {
-        let request = Request {
-            addr: 0x100,
-            size: RequestSize::Size2,
-        };
-
-        let split_request = request.iter_bytes().collect::<Vec<_>>();
-        let addresses = split_request.iter().map(|r| r.addr).collect::<Vec<_>>();
-        let sizes = split_request.iter().map(|r| r.size).collect::<Vec<_>>();
-
-        assert_eq!(addresses, vec![0x100, 0x101]);
-        assert!(sizes.iter().all(|&s| s == RequestSize::Size1));
     }
 
     #[test]

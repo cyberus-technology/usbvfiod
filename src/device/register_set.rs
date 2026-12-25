@@ -2,9 +2,11 @@
 //!
 //! This module helps to create device emulation that needs contiguous MMIO regions.
 
-use std::convert::TryInto;
+use std::{convert::TryInto, ops::Range};
 
-use crate::device::bus::{Request, SingleThreadedBusDevice};
+use tracing::debug;
+
+use crate::device::bus::{Request, RequestSize, SingleThreadedBusDevice};
 
 /// A builder for [`RegisterSet`] objects.
 ///
@@ -274,6 +276,18 @@ pub struct RegisterSet<const SIZE: usize> {
 }
 
 impl<const SIZE: usize> RegisterSet<SIZE> {
+    /// Convert a bus [`Request`] into a validated byte range within `[0, SIZE)`.
+    ///
+    /// Returns `None` if the request wraps around `u64::MAX`, cannot be represented as `usize`, or
+    /// extends past `SIZE`.
+    fn slice_range(req: Request) -> Option<Range<usize>> {
+        let range: Range<u64> = req.try_into().ok()?;
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+
+        (end <= SIZE).then_some(start..end)
+    }
+
     /// Write the underlying register value regardless of register writability
     /// or W1C semantics.
     ///
@@ -281,17 +295,14 @@ impl<const SIZE: usize> RegisterSet<SIZE> {
     /// read-only or W1C registers.
     ///
     /// # Panics
-    /// Panics if `req.addr` cannot fit in `usize` or is outside the bounds `[0, SIZE)`.
+    /// Panics if the byte range of `req` wraps around `u64::MAX`, cannot fit in `usize`, or
+    /// extends outside `[0, SIZE)`.
     #[allow(unused)]
     pub fn write_direct(&mut self, req: Request, val: u64) {
+        let range = Self::slice_range(req).expect("write_direct request out of RegisterSet bounds");
         let le_bytes = val.to_le_bytes();
 
-        for (req, &byte) in req.iter_bytes().zip(&le_bytes) {
-            // This unwrap assumes req.addr fits in usize and is within [0, SIZE).
-            // Checked bus.rs: Request.addr is defined as plain u64 with no constraints.
-            // No bounds checking before array access - caller responsibility like array[index].
-            let off: usize = req.addr.try_into().unwrap();
-
+        for (off, &byte) in range.zip(&le_bytes) {
             self.data[off] = byte;
         }
     }
@@ -323,18 +334,28 @@ fn fold_iter_le(it: impl Iterator<Item = u8>) -> u64 {
     })
 }
 
+/// Return an all-bits-set value matching the byte width of `size`.
+fn all_ones(size: RequestSize) -> u64 {
+    let bytes: u8 = size.into();
+    let empty_bits = u64::BITS - u8::BITS * u32::from(bytes);
+
+    !0 >> empty_bits
+}
+
 impl<const SIZE: usize> RegisterSet<SIZE> {
     /// Same as `read` from [`SingleThreadedBusDevice`], but without requiring a mutable reference.
+    ///
+    /// Out-of-bounds, straddling, or wrapping requests return all bits set for `req.size` (matching
+    /// [`DefaultDevice`](crate::device::bus::DefaultDevice) PCI semantics) instead of panicking.
     #[must_use]
     pub fn read(&self, req: Request) -> u64 {
-        fold_iter_le(req.iter_bytes().map(|r| -> u8 {
-            // TODO: This unwrap assumes r.addr fits in usize and is within [0, SIZE).
-            // iter_bytes() splits req into individual byte requests but doesn't validate addresses.
-            // Checked bus.rs: Request.addr is plain u64. Each r.addr could overflow platform
-            // conversion or exceed array bounds, especially with large initial req.addr.
-            let off: usize = r.addr.try_into().unwrap();
-            self.data[off]
-        }))
+        Self::slice_range(req).map_or_else(
+            || {
+                debug!("Ignored out-of-bounds register read: {req}");
+                all_ones(req.size)
+            },
+            |range| fold_iter_le(self.data[range].iter().copied()),
+        )
     }
 }
 
@@ -345,13 +366,13 @@ impl<const SIZE: usize> SingleThreadedBusDevice for RegisterSet<SIZE> {
     }
 
     fn write(&mut self, req: Request, val: u64) {
+        let Some(range) = Self::slice_range(req) else {
+            debug!("Ignored out-of-bounds register write: {req} <- {val:#016x}");
+            return;
+        };
         let le_bytes = val.to_le_bytes();
 
-        for (req, &byte) in req.iter_bytes().zip(&le_bytes) {
-            // This unwrap assumes req.addr fits in usize and is within [0, SIZE).
-            // Same bounds checking issue as write_direct() above - caller responsibility.
-            let off: usize = req.addr.try_into().unwrap();
-
+        for (off, &byte) in range.zip(&le_bytes) {
             // Set writable bits to zero.
             self.data[off] &= !self.rw_mask[off];
 
@@ -547,5 +568,72 @@ mod tests {
         // Test if the bits with w1c semantic are overwritten.
         region.write_direct(Request::new(0, RequestSize::Size1), 0xf0);
         assert_eq!(region.read(Request::new(0, RequestSize::Size1)), 0xf0);
+    }
+
+    #[test]
+    fn out_of_bounds_and_wrapping_reads_return_all_ones() {
+        let region: RegisterSet<4> = RegisterSetBuilder::<4>::new()
+            .u32_le_ro_at(0, 0x1234_5678)
+            .into();
+
+        // Completely out-of-bounds reads of every RequestSize return PCI all-ones.
+        assert_eq!(region.read(Request::new(4, RequestSize::Size1)), 0xFF);
+        assert_eq!(region.read(Request::new(4, RequestSize::Size2)), 0xFFFF);
+        assert_eq!(
+            region.read(Request::new(4, RequestSize::Size4)),
+            0xFFFF_FFFF
+        );
+        assert_eq!(
+            region.read(Request::new(4, RequestSize::Size8)),
+            0xFFFF_FFFF_FFFF_FFFF
+        );
+
+        // Straddling reads across SIZE and wrapping reads across u64::MAX also return all-ones.
+        assert_eq!(
+            region.read(Request::new(2, RequestSize::Size4)),
+            0xFFFF_FFFF
+        );
+        assert_eq!(
+            region.read(Request::new(u64::MAX, RequestSize::Size2)),
+            0xFFFF
+        );
+
+        // In-bounds state remains intact.
+        assert_eq!(
+            region.read(Request::new(0, RequestSize::Size4)),
+            0x1234_5678
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_and_straddling_writes_are_ignored_atomically() {
+        let mut region: RegisterSet<4> = RegisterSetBuilder::<4>::new()
+            .u32_le_rw_at(0, 0x1122_3344)
+            .into();
+
+        // Completely out-of-bounds and wrapping writes are ignored without panicking.
+        region.write(Request::new(4, RequestSize::Size2), 0xAAAA);
+        region.write(Request::new(u64::MAX, RequestSize::Size4), 0xBBBB_BBBB);
+        assert_eq!(
+            region.read(Request::new(0, RequestSize::Size4)),
+            0x1122_3344
+        );
+
+        // A multi-byte write straddling the end of the region must not partially mutate in-bounds bytes.
+        region.write(Request::new(2, RequestSize::Size4), 0xDEAD_BEEF);
+        assert_eq!(
+            region.read(Request::new(0, RequestSize::Size4)),
+            0x1122_3344
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "write_direct request out of RegisterSet bounds")]
+    fn write_direct_panics_on_straddling_request() {
+        let mut region: RegisterSet<4> = RegisterSetBuilder::<4>::new()
+            .u32_le_rw_at(0, 0x1122_3344)
+            .into();
+
+        region.write_direct(Request::new(2, RequestSize::Size4), 0xDEAD_BEEF);
     }
 }
